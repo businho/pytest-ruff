@@ -1,5 +1,6 @@
 """Each test makes a small project and runs pytest on it, in a process of its own."""
 
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -69,12 +70,24 @@ def test_one_more_run_for_each_failure(run, write, runs, monkeypatch, color):
     monkeypatch.setenv("FORCE_COLOR", color)
     for name in ("a.py", "b.py", "folder/c.py"):
         write(name)
-    write("folder/bad.py", UNUSED_IMPORT + UNFORMATTED)
+    # A line of the diff is "--- text", like the first line of the diff of a file.
+    write("folder/bad.py", 'import os\n\n\ndef f():\n    """\n-- text\n    """\n')
 
     result = run("--ruff", "--ruff-format")
 
     result.assert_outcomes(passed=6, failed=2)
     assert runs() == ["check", "check", "format", "format"]
+
+
+def test_no_run_for_the_items_of_other_plugins(run, write, runs):
+    # ruff would read this file as Python.
+    write("doc.txt", ">>> 1\n1\n")
+    write("ok.py")
+
+    result = run("--ruff-format", "--doctest-glob=*.txt")
+
+    result.assert_outcomes(passed=2)
+    assert runs() == ["format"]
 
 
 def test_one_run_for_each_worker(run, write, runs):
@@ -89,17 +102,21 @@ def test_one_run_for_each_worker(run, write, runs):
 
 
 @pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
-def test_broken_configuration_of_one_folder(run, write, option):
+def test_broken_configuration_of_one_folder(run, write, pytester, option):
     # It stops ruff before the first file.
     write("ok.py")
     write("bad.py", UNUSED_IMPORT + UNFORMATTED)
     write("broken/ruff.toml", "broken = 1\n")
     write("broken/ok.py")
 
-    result = run(option)
+    result = run(option, "--junitxml=report.xml")
 
     result.assert_outcomes(passed=1, failed=2)
-    result.stdout.fnmatch_lines(["*unknown field `broken`*"])
+    report = ET.parse(pytester.path / "report.xml")
+    bad, broken = (failure.get("message") for failure in report.iter("failure"))
+    assert "`os` imported but unused" in bad or bad == "File would be reformatted"
+    assert "unknown field `broken`" in broken
+    assert bad == bad.strip()
 
 
 @pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
@@ -147,6 +164,21 @@ def test_output_that_the_plugin_does_not_know(run, write, pytester, option, outp
     run(option).assert_outcomes(passed=1, failed=1)
 
 
+def test_without_a_folder_for_temporary_files(run, write, pytester):
+    pytester.makeconftest(
+        """
+        import tempfile
+
+        collect_ignore = ["conftest.py"]
+        tempfile.tempdir = "missing"
+        """
+    )
+    write("bad.py", UNUSED_IMPORT)
+    write("ok.py")
+
+    run("--ruff").assert_outcomes(passed=1, failed=1)
+
+
 def test_names_of_files(run, write, runs):
     names = ["with space", "ünïcode", "@at", "#hash", "-dash", "quote's", "{a}[b]$c"]
     for name in names:
@@ -167,33 +199,32 @@ def test_name_with_a_new_line(run, write):
     run("--ruff", "--ruff-format").assert_outcomes(passed=2, failed=2)
 
 
-def test_more_files_than_a_command_line_can_have(run, write):
+@pytest.mark.skipif(sys.platform != "linux", reason="no such names elsewhere")
+def test_name_that_is_not_utf_8(run, write):
+    write(os.fsdecode(b"\xff.py"), UNUSED_IMPORT)
+    write("ok.py")
+
+    run("--ruff").assert_outcomes(passed=1, failed=1)
+
+
+def test_more_files_than_a_command_line_can_have(run, write, runs):
     # The limit is 32,767 characters on Windows.
     for number in range(300):
         write(f"{number:0>110}.py")
 
     run("--ruff").assert_outcomes(passed=300)
 
+    assert runs() == ["check"]
+
 
 @pytest.mark.parametrize("setting", ["fix", "fix-only"])
-def test_run_for_all_the_files_does_not_fix_them(run, write, pytester, setting):
+def test_files_are_not_fixed(run, write, pytester, setting):
     write("ruff.toml", f"{setting} = true\n")
-    write("a.py", UNUSED_IMPORT)
-    write("b.py", UNUSED_IMPORT)
-    pytester.makeconftest(
-        """
-        collect_ignore = ["conftest.py"]
+    write("bad.py", UNUSED_IMPORT)
 
+    run("--ruff").assert_outcomes(failed=1)
 
-        def pytest_runtest_teardown(item):
-            item.session.shouldstop = "after the first test"
-        """
-    )
-
-    run("--ruff").assert_outcomes(passed=1)
-
-    assert (pytester.path / "a.py").read_text() == ""
-    assert (pytester.path / "b.py").read_text() == UNUSED_IMPORT
+    assert (pytester.path / "bad.py").read_text() == UNUSED_IMPORT
 
 
 def test_format_without_lint(run, write):

@@ -9,6 +9,8 @@ import pytest
 from ruff.__main__ import find_ruff_bin
 
 BATCHES_KEY = pytest.StashKey[dict[type, dict]]()
+# A configuration can ask ruff to fix the files, but a test only checks them.
+CHECK = ("check", "--no-fix", "--no-fix-only")
 UNFORMATTED = "File would be reformatted"
 
 
@@ -68,8 +70,8 @@ class RuffError(Exception):
     """What ruff said, and the line and a description of each problem, for a summary."""
 
     def __init__(self, message, problems=None):
-        super().__init__(message)
-        self.problems = problems or [(1, message)]
+        super().__init__(message.rstrip())
+        self.problems = problems or [(1, str(self))]
 
 
 class RuffFile(pytest.File):
@@ -118,7 +120,7 @@ def run_ruff_on_many(args, paths, config_file):
 
 def check_file(path, config_file, problems=None):
     failed, output = run_ruff(
-        ["check", "--quiet", "--output-format=full"], path, config_file
+        [*CHECK, "--quiet", "--output-format=full"], path, config_file
     )
     if failed:
         raise RuffError(output, problems)
@@ -132,15 +134,7 @@ def format_file(path, config_file):
 
 class RuffItem(pytest.Item):
     name = "ruff"
-    # The batch never fixes a file, which a configuration can ask for: each worker of
-    # pytest-xdist has a batch with all the files.
-    batch_args = (
-        "check",
-        "--no-fix",
-        "--no-fix-only",
-        "--quiet",
-        "--output-format=json",
-    )
+    batch_args = (*CHECK, "--output-format=json")
     # The packages that pytest doesn't set up for this item.
     left_out = frozenset()
 
@@ -156,8 +150,8 @@ class RuffItem(pytest.Item):
 
     def runtest(self):
         problems = self.batch().get(str(self.path))
-        # Only a file without problems is done. The others, and the ones that the
-        # batch doesn't know, get a run of their own, which decides and has the text.
+        # The batch can only say that a file is fine. A file with problems, or that is
+        # not there, gets a run of its own, which decides and has the whole text.
         if problems != []:
             self.handler(self.path, problems)
 
@@ -173,8 +167,8 @@ class RuffItem(pytest.Item):
     def run_batch(self, paths):
         """Run ruff once on the files and return a list of problems for each one.
 
-        A file that is not there needs a run of its own. ruff stops at a broken
-        configuration, for example, which can be the one of a single folder.
+        Return nothing if that is not clear. For example, ruff stops at a broken
+        configuration, which can be the one of a single folder.
         """
         problems = {path: [] for path in paths}
         try:
@@ -190,6 +184,7 @@ class RuffItem(pytest.Item):
 
     @staticmethod
     def read_batch(output):
+        """Yield the path, the line and a description of each problem."""
         for problem in json.loads(output):
             row, column = problem["location"]["row"], problem["location"]["column"]
             # Old versions of ruff have no code for a syntax error.
@@ -207,10 +202,10 @@ class RuffItem(pytest.Item):
 
         # In the other styles pytest can color the text as if it was Python.
         failure = excinfo.getrepr(style="native")
-        failure.reprtraceback.reprentries[0].lines = [f"{str(error).rstrip()}\n"]
+        failure.reprtraceback.reprentries[0].lines = [f"{error}\n"]
         # The summary, the JUnit report and other plugins read these.
         lines, descriptions = zip(*error.problems)
-        failure.reprcrash.message = "\n".join(descriptions).rstrip()
+        failure.reprcrash.message = "\n".join(descriptions)
         failure.reprcrash.path = str(self.path)
         failure.reprcrash.lineno = lines[0]
         return failure
@@ -229,8 +224,9 @@ class RuffFormatItem(RuffItem):
 
     @staticmethod
     def read_batch(output):
-        without_colors = re.sub(r"\x1b\[[\d;]*m", "", output)
-        for path in re.findall(r"^--- (.+)\n\+\+\+ \1$", without_colors, re.MULTILINE):
+        # The diff of each file starts with its path in two lines.
+        diff = re.sub(r"\x1b\[[\d;]*m", "", output)
+        for path in re.findall(r"^--- (.+)\n\+\+\+ \1$", diff, re.MULTILINE):
             yield path, 1, UNFORMATTED
 
     def handler(self, path, problems):
