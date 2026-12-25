@@ -26,7 +26,7 @@ Each option runs ruff once for all the files, in the first of its tests, and onc
 
 You can override ruff configuration options by placing a `pyproject.toml` or `ruff.toml` file in your project directory, like when using standalone ruff.
 
-The plugin checks the `.py` and `.pyi` files that pytest finds, except the ones that ruff is configured to exclude. Two settings of ruff have no effect here: `include`, because ruff gets each file by its name, and `fix`, because a test never changes your files. If `testpaths` only has the folder of the tests, add the folder of the source code to it:
+The plugin checks the `.py` and `.pyi` files that pytest finds, except the ones that ruff is configured to exclude. The `include` setting of ruff has no effect here, because ruff gets each file by its name. Neither does `fix`, because a test never changes your files. If `testpaths` only has the folder of the tests, add the folder of the source code to it:
 
 ```toml
 [tool.pytest.ini_options]
