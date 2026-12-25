@@ -52,6 +52,8 @@ enable = true
 [tool.pytest.ini_options]
 addopts = "--capture=no"
 filterwarnings = ["error"]
+# Not the root: tox environments that run in parallel create and delete files there.
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 88
