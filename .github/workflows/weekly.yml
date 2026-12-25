@@ -1,0 +1,19 @@
+name: Weekly
+
+# Every Monday: a new release of pytest or ruff can break the plugin without any
+# commit here.
+#
+# In a file of its own because GitHub disables a workflow with a schedule after 60
+# days without activity in the repository, and that would also stop the tests of the
+# pull requests.
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/python-package.yml
+    secrets: inherit

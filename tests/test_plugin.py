@@ -1,65 +1,83 @@
-import os
 import subprocess
 import sys
-import types
+
+import pytest
 
 import pytest_ruff
-from pytest_ruff._pytest_compat import Stash, get_stash
-
-
-def _session(item_cls, path):
-    # Build a minimal session holding a single ruff item, enough for the batch
-    # functions, which only read `session.items` and each item's `fspath`.
-    item = item_cls.__new__(item_cls)
-    item.fspath = path
-    return types.SimpleNamespace(items=[item])
 
 
 def test_configure(mocker):
     config = mocker.Mock(
         cache={pytest_ruff.HISTKEY: mocker.sentinel.cache},
         option=mocker.Mock(ruff=True),
-        stash=Stash(),
+        stash=pytest.Stash(),
     )
     pytest_ruff.pytest_configure(config)
-    assert get_stash(config) == mocker.sentinel.cache
+    assert config.stash[pytest_ruff.MTIMES_KEY] == mocker.sentinel.cache
 
 
 def test_configure_without_ruff(mocker):
     config = mocker.Mock(
         option=mocker.Mock(ruff=False),
+        stash=pytest.Stash(),
         # Mocking to `not hasattr(config, "cache")`.
         spec=["addinivalue_line", "option", "stash"],
     )
-    set_stash_mock = mocker.patch("pytest_ruff.set_stash", spec=True)
     pytest_ruff.pytest_configure(config)
-    set_stash_mock.assert_not_called()
+    assert pytest_ruff.MTIMES_KEY not in config.stash
 
 
-def test_batch_check_results():
-    path = "tests/assets/check_broken.py"
-    session = _session(pytest_ruff.RuffItem, path)
-    failures, error = pytest_ruff.batch_check_results(session, None)
-    assert error is None
-    assert "`os` imported but unused" in failures[os.path.realpath(path)]
+def test_check_file():
+    with pytest.raises(pytest_ruff.RuffError, match=r"`os` imported but unused"):
+        pytest_ruff.check_file("tests/assets/check_broken.py", None)
 
 
-def test_batch_format_results():
-    path = "tests/assets/format_broken.py"
-    session = _session(pytest_ruff.RuffFormatItem, path)
-    failing, error = pytest_ruff.batch_format_results(session, None)
-    assert error is None
-    assert os.path.realpath(path) in failing
+def test_format_file():
+    with pytest.raises(pytest_ruff.RuffError, match=r"File would be reformatted"):
+        pytest_ruff.format_file("tests/assets/format_broken.py", None)
+
+
+@pytest.mark.parametrize("command", ["check", "format"])
+@pytest.mark.parametrize(
+    ("death", "status"), [("exit 101", "101"), ("kill -9 $$", "-9")]
+)
+def test_ruff_that_dies(mocker, tmp_path, command, death, status):
+    ruff = tmp_path / "ruff"
+    ruff.write_text(f"#!/bin/sh\necho an error >&2\necho an output\n{death}\n")
+    ruff.chmod(0o755)
+    mocker.patch("pytest_ruff.find_ruff_bin", return_value=str(ruff))
+    function = getattr(pytest_ruff, f"{command}_file")
+
+    with pytest.raises(pytest_ruff.RuffError) as error:
+        function("tests/assets/ok.py", None)
+
+    assert str(error.value).splitlines() == [
+        "an error",
+        "an output",
+        f"ruff {command} exited with status {status}",
+    ]
 
 
 def test_pytest_ruff():
-    out, err = subprocess.Popen(
+    out, _ = subprocess.Popen(
         [sys.executable, "-m", "pytest", "--ruff", "tests/assets/check_broken.py"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ).communicate()
     out_utf8 = out.decode("utf-8")
     assert "`os` imported but unused" in out_utf8
+
+
+def test_pytest_without_ruff_options():
+    process = subprocess.Popen(
+        [sys.executable, "-m", "pytest", "tests/assets/check_broken.py"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = process.communicate()
+    assert err.decode() == ""
+    assert "no tests ran" in out.decode()
+    assert process.returncode == pytest.ExitCode.NO_TESTS_COLLECTED
 
 
 def test_pytest_ruff_format():
