@@ -79,7 +79,11 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 class RuffError(Exception):
-    pass
+    """What ruff said, and the details that are too long for a summary."""
+
+    def __init__(self, message, details=""):
+        super().__init__(message)
+        self.details = details
 
 
 class RuffFile(pytest.File):
@@ -110,7 +114,7 @@ def run_ruff(args, path, config_file):
     stdout, stderr = (output.decode() for output in child.communicate())
 
     if child.returncode not in (0, 1):
-        # The status is the last line, because the summary shows the first one.
+        # The status is the last line, because a summary can have only the first one.
         raise RuffError(
             f"{stderr}{stdout}ruff {args[0]} exited with status {child.returncode}"
         )
@@ -129,7 +133,7 @@ def check_file(path, config_file):
 def format_file(path, config_file):
     failed, diff = run_ruff(["format", "--diff"], path, config_file)
     if failed:
-        raise RuffError(f"File would be reformatted\n{diff}")
+        raise RuffError("File would be reformatted", diff)
 
 
 class RuffItem(pytest.Item):
@@ -163,15 +167,16 @@ class RuffItem(pytest.Item):
             ruffmtimes[str(self.path)] = self._ruffmtime
 
     def repr_failure(self, excinfo):
-        if not isinstance(excinfo.value, RuffError):
+        error = excinfo.value
+        if not isinstance(error, RuffError):
             return super().repr_failure(excinfo)
 
-        output = str(excinfo.value)
-        failure = excinfo.getrepr(style="value")
-        if failure.reprcrash is None:  # Before pytest 7.4.
-            return output
-        # What the summary shows. On a CI, pytest doesn't cut it to one line.
-        failure.reprcrash.message = output.partition("\n")[0]
+        # In the other styles pytest can color the text as if it was Python.
+        failure = excinfo.getrepr(style="native")
+        text = f"{error}\n{error.details}".rstrip()
+        failure.reprtraceback.reprentries[0].lines = [f"{text}\n"]
+        # The summary, the JUnit report and other plugins read these.
+        failure.reprcrash.message = str(error).rstrip()
         failure.reprcrash.path = str(self.path)
         failure.reprcrash.lineno = 1
         return failure

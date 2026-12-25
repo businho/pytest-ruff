@@ -33,6 +33,8 @@ ruff = "pytest_ruff"
 
 [dependency-groups]
 dev = [
+    # pytest colors its output with it, but only requires it since 8.4.
+    "pygments>=2.21.1",
     "pytest-cov>=7.1.0",
     "pytest-mock>=3.17.0",
     "pytest-xdist>=3.9.0",

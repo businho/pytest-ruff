@@ -4,8 +4,7 @@ import re
 import xml.etree.ElementTree as ET
 
 import pytest
-
-import pytest_ruff
+from ruff.__main__ import find_ruff_bin
 
 pytest_plugins = ["pytester"]
 
@@ -38,24 +37,6 @@ def test_format_without_lint(run, write):
 
     result.assert_outcomes(failed=1)
     result.stdout.no_fnmatch_line("*F401*")
-
-
-@pytest.mark.parametrize("function", ["check_file", "format_file"])
-@pytest.mark.parametrize(
-    ("command", "status"), [("exit 101", "101"), ("kill -9 $$", "-9")]
-)
-def test_ruff_that_dies(mocker, tmp_path, function, command, status):
-    ruff = tmp_path / "ruff"
-    ruff.write_text(f"#!/bin/sh\necho error: a reason >&2\n{command}\n")
-    ruff.chmod(0o755)
-    mocker.patch("pytest_ruff.find_ruff_bin", return_value=str(ruff))
-
-    with pytest.raises(pytest_ruff.RuffError) as error:
-        getattr(pytest_ruff, function)("tests/assets/ok.py", None)
-
-    first, last = str(error.value).splitlines()
-    assert first == "error: a reason"
-    assert last.endswith(f"exited with status {status}")
 
 
 def test_stub_file(run, write):
@@ -98,13 +79,36 @@ def test_failure_is_the_output_of_ruff(run, write, pytester):
     run("--ruff", "--ruff-format", "--junitxml=report.xml")
 
     report = ET.parse(pytester.path / "report.xml")
-    lint, formatting = (failure.text for failure in report.iter("failure"))
-    assert "`os` imported but unused" in lint
-    assert "Error" not in lint
-    assert "Found" not in lint
-    assert formatting.splitlines()[0] == "File would be reformatted"
-    assert "\n-x  =  1\n" in formatting
-    assert "\n+x = 1" in formatting
+    lint, formatting = report.iter("failure")
+    assert "`os` imported but unused" in lint.text
+    assert "Error" not in lint.text
+    assert "Found" not in lint.text
+    assert lint.get("message") == lint.text
+    assert formatting.text.splitlines()[0] == "File would be reformatted"
+    assert "\n-x  =  1\n" in formatting.text
+    assert "\n+x = 1" in formatting.text
+    assert formatting.get("message") == "File would be reformatted"
+
+
+def test_failure_has_every_line(run, write):
+    # A form feed ends a line for str.splitlines(), but not for ruff.
+    write("bad.py", (UNFORMATTED + "\f\n") * 5 + "last  =  1\n")
+
+    result = run("--ruff-format")
+
+    assert "+last = 1" in result.outlines
+
+
+def test_failure_has_the_colors_of_ruff(run, write, pytester, monkeypatch):
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.setenv("PY_COLORS", "1")  # pytester sets it to 0.
+    write("bad.py", UNUSED_IMPORT)
+    ruff = pytester.run(find_ruff_bin(), "check", "--output-format=full", "bad.py")
+    assert "\x1b[" in ruff.outlines[0]
+
+    result = run("--ruff")
+
+    assert ruff.outlines[0] in result.outlines
 
 
 def test_failure_with_xdist(run, write):
@@ -130,7 +134,6 @@ def test_summary_on_a_ci(run, write, monkeypatch, args):
     assert result.outlines.count("+x = 1") == 1
 
 
-@pytest.mark.skipif(pytest.version_tuple < (7, 4), reason="there is no location")
 def test_location_of_a_failure(run, write):
     write("bad.py", UNFORMATTED)
 

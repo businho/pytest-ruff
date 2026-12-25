@@ -37,6 +37,27 @@ def test_format_file():
         pytest_ruff.format_file("tests/assets/format_broken.py", None)
 
 
+@pytest.mark.parametrize("command", ["check", "format"])
+@pytest.mark.parametrize(
+    ("death", "status"), [("exit 101", "101"), ("kill -9 $$", "-9")]
+)
+def test_ruff_that_dies(mocker, tmp_path, command, death, status):
+    ruff = tmp_path / "ruff"
+    ruff.write_text(f"#!/bin/sh\necho an error >&2\necho an output\n{death}\n")
+    ruff.chmod(0o755)
+    mocker.patch("pytest_ruff.find_ruff_bin", return_value=str(ruff))
+    function = getattr(pytest_ruff, f"{command}_file")
+
+    with pytest.raises(pytest_ruff.RuffError) as error:
+        function("tests/assets/ok.py", None)
+
+    assert str(error.value).splitlines() == [
+        "an error",
+        "an output",
+        f"ruff {command} exited with status {status}",
+    ]
+
+
 def test_pytest_ruff():
     out, _ = subprocess.Popen(
         [sys.executable, "-m", "pytest", "--ruff", "tests/assets/check_broken.py"],
