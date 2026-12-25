@@ -83,7 +83,9 @@ def test_failure_is_the_output_of_ruff(run, write, pytester):
     assert "`os` imported but unused" in lint.text
     assert "Error" not in lint.text
     assert "Found" not in lint.text
-    assert lint.get("message") == lint.text
+    # The first lines, because pytest can cut the message in the report.
+    assert lint.get("message").splitlines()[:2] == lint.text.splitlines()[:2]
+    assert not lint.get("message").endswith("\n")
     assert formatting.text.splitlines()[0] == "File would be reformatted"
     assert "\n-x  =  1\n" in formatting.text
     assert "\n+x = 1" in formatting.text
