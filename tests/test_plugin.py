@@ -4,28 +4,27 @@ import sys
 import pytest
 
 import pytest_ruff
-from pytest_ruff._pytest_compat import Stash, get_stash
 
 
 def test_configure(mocker):
     config = mocker.Mock(
         cache={pytest_ruff.HISTKEY: mocker.sentinel.cache},
         option=mocker.Mock(ruff=True),
-        stash=Stash(),
+        stash=pytest.Stash(),
     )
     pytest_ruff.pytest_configure(config)
-    assert get_stash(config) == mocker.sentinel.cache
+    assert config.stash[pytest_ruff.MTIMES_KEY] == mocker.sentinel.cache
 
 
 def test_configure_without_ruff(mocker):
     config = mocker.Mock(
         option=mocker.Mock(ruff=False),
+        stash=pytest.Stash(),
         # Mocking to `not hasattr(config, "cache")`.
         spec=["addinivalue_line", "option", "stash"],
     )
-    set_stash_mock = mocker.patch("pytest_ruff.set_stash", spec=True)
     pytest_ruff.pytest_configure(config)
-    set_stash_mock.assert_not_called()
+    assert pytest_ruff.MTIMES_KEY not in config.stash
 
 
 def test_check_file():
@@ -39,13 +38,25 @@ def test_format_file():
 
 
 def test_pytest_ruff():
-    out, err = subprocess.Popen(
+    out, _ = subprocess.Popen(
         [sys.executable, "-m", "pytest", "--ruff", "tests/assets/check_broken.py"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     ).communicate()
     out_utf8 = out.decode("utf-8")
     assert "`os` imported but unused" in out_utf8
+
+
+def test_pytest_without_ruff_options():
+    process = subprocess.Popen(
+        [sys.executable, "-m", "pytest", "tests/assets/check_broken.py"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = process.communicate()
+    assert err.decode() == ""
+    assert "no tests ran" in out.decode()
+    assert process.returncode == pytest.ExitCode.NO_TESTS_COLLECTED
 
 
 def test_pytest_ruff_format():

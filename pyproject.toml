@@ -1,48 +1,68 @@
-[tool.poetry]
+[project]
 name = "pytest-ruff"
-version = "0.0.0"
+dynamic = ["version"]
 description = "pytest plugin to check ruff requirements."
-authors = ["Iuri de Silvio <iurisilvio@gmail.com>"]
+authors = [{ name = "Iuri de Silvio", email = "iurisilvio@gmail.com" }]
 readme = "README.md"
-classifiers = [ "Development Status :: 4 - Beta", "Intended Audience :: Developers", "Operating System :: OS Independent", "Framework :: Pytest", "Programming Language :: Python :: 3", "Programming Language :: Python :: 3 :: Only", "Topic :: Software Development :: Libraries :: Python Modules"]
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+# The "oldest" environment of tox tests these versions.
+dependencies = ["pytest>=7.0.0", "ruff>=0.5.2"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Framework :: Pytest",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 
-[tool.poetry.urls]
+[project.urls]
 Homepage = "https://github.com/businho/pytest-ruff"
 
+[project.entry-points.pytest11]
+ruff = "pytest_ruff"
+
+[dependency-groups]
+dev = [
+    "pytest-cov>=7.1.0",
+    "pytest-mock>=3.17.0",
+]
+
 [build-system]
-requires = ["poetry-core>=1.0.0", "poetry-dynamic-versioning"]
+requires = ["poetry-core>=2.2,<3", "poetry-dynamic-versioning>=1,<2"]
 build-backend = "poetry_dynamic_versioning.backend"
 
-[tool.poetry.dependencies]
-pytest = ">=5"
-python = "^3.8"
-ruff = ">=0.0.242"
-
-[tool.poetry.group.dev.dependencies]
-pytest-mock = "^3.10.0"
-pytest-cov = "^4.1.0"
+[tool.poetry]
+# The version comes from the git tag, through poetry-dynamic-versioning.
+packages = [{ include = "pytest_ruff" }]
+version = "0.0.0"
 
 [tool.poetry-dynamic-versioning]
 enable = true
 
 [tool.pytest.ini_options]
 addopts = "--capture=no"
-filterwarnings = [
-    "error",
-    # pytest-cov warnings
-    "ignore:ast.Str is deprecated and will be removed in Python 3.14; use ast.Constant instead:DeprecationWarning",
-    "ignore:Attribute s is deprecated and will be removed in Python 3.14; use value instead:DeprecationWarning",
-    "ignore:ast.NameConstant is deprecated and will be removed in Python 3.14; use ast.Constant instead:DeprecationWarning",
-]
+filterwarnings = ["error"]
+# Not the root: tox environments that run in parallel create and delete files there.
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 88
 
-[tool.poetry.plugins]
-pytest11 = { ruff = "pytest_ruff" }
-
 [tool.coverage.run]
 branch = true
+parallel = true
+# Most tests run pytest in a process of its own.
+patch = ["subprocess"]
 
 [tool.coverage.report]
 precision = 2

@@ -1,6 +1,8 @@
 __pycache__/
 .tox/
+# tox writes the path of its last environment here.
+.venv
+dist/
 
-.coverage
+.coverage*
 coverage*.xml
-poetry.lock
