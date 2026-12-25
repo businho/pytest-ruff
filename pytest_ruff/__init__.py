@@ -157,7 +157,7 @@ class RuffItem(pytest.Item):
         self._config_file = config_file
         # Only files with the same configuration share a batch, because in one run ruff
         # can use the configuration of a folder for the files of another.
-        self._group = type(self), config_folder(self.path)
+        self._group = type(self), config_file, config_folder(self.path)
         # Some plugins read the fixtures of every item, not only of functions.
         self.funcargs = {}
 

@@ -20,7 +20,7 @@ pytest --ruff --ruff-format
 
 `--ruff` and `--ruff-format` also work alone. `-m ruff` runs only these tests, and `-m "not ruff"` runs all the others.
 
-ruff runs once for all the files with the same configuration, not once for each file. Only a file with a problem gets one more run. With pytest-xdist, each worker does this on its own.
+ruff runs once for all the files with the same nearest `pyproject.toml` or `ruff.toml`. Each file that doesn't pass in that run gets one of its own. With pytest-xdist, each worker does this.
 
 ## Configuration
 

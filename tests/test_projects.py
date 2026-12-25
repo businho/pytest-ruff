@@ -141,14 +141,41 @@ def test_one_run_for_each_worker(run, write, runs):
 def test_configurations_of_two_folders(
     run, write, pytester, monkeypatch, option, name, table
 ):
-    # In one run for both files, ruff would use the first configuration for app/bad.py.
+    # In one run for both files, ruff would use the first configuration for bad.py.
     write("ruff.toml", "line-length = 100\n")
     write("shared/ok.py")
     write(f"app/{name}", f'{table}line-length = 20\n{table}lint.select = ["E501"]\n')
-    write("app/bad.py", "numbers = [1, 2, 3, 4, 5]\n")
+    write("app/src/bad.py", "numbers = [1, 2, 3, 4, 5]\n")
     monkeypatch.chdir(pytester.path / "app")
 
     run(option, ".", "../shared").assert_outcomes(passed=1, failed=1)
+
+
+def test_items_with_configurations_of_their_own(run, write, pytester):
+    # The items of another plugin, because --ruff-config is the same for all of them.
+    pytester.makeconftest(
+        """
+        import pytest
+        from pytest_ruff import RuffItem
+
+
+        class File(pytest.File):
+            def collect(self):
+                config = f"{self.path.stem}.toml"
+                yield RuffItem.from_parent(self, name="ruff", config_file=config)
+
+
+        def pytest_collect_file(file_path, parent):
+            if file_path.name in ("a.py", "b.py"):
+                return File.from_parent(parent, path=file_path)
+        """
+    )
+    write("a.py", UNUSED_IMPORT)
+    write("a.toml", 'lint.ignore = ["F401"]\n')
+    write("b.py", UNUSED_IMPORT)
+    write("b.toml")
+
+    run().assert_outcomes(passed=1, failed=1)
 
 
 @pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
