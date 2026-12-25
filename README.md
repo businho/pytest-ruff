@@ -20,11 +20,13 @@ pytest --ruff --ruff-format
 
 `--ruff` and `--ruff-format` also work alone. `-m ruff` runs only these tests, and `-m "not ruff"` runs all the others.
 
+ruff runs once for all the files with the same nearest `pyproject.toml` or `ruff.toml`. Each file that doesn't pass in that run gets one of its own. With pytest-xdist, each worker does this.
+
 ## Configuration
 
 You can override ruff configuration options by placing a `pyproject.toml` or `ruff.toml` file in your project directory, like when using standalone ruff.
 
-The plugin checks the `.py` and `.pyi` files that pytest finds, except the ones that ruff is configured to exclude. The `include` setting of ruff has no effect here, because ruff gets each file by its name. If `testpaths` only has the folder of the tests, add the folder of the source code to it:
+The plugin checks the `.py` and `.pyi` files that pytest finds, except the ones that ruff is configured to exclude. The `include` setting of ruff has no effect here, because ruff gets each file by its name. Neither does `fix`, because a test never changes your files. If `testpaths` only has the folder of the tests, add the folder of the source code to it:
 
 ```toml
 [tool.pytest.ini_options]
