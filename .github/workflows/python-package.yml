@@ -4,10 +4,7 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
-  schedule:
-    # Every Monday: a new release of pytest or ruff can break the plugin
-    # without any commit here.
-    - cron: "23 6 * * 1"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
