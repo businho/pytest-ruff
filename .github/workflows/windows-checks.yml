@@ -1,0 +1,123 @@
+name: Windows checks (temporary)
+
+# Experiments for the pull request. The next commit removes this file.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  mutations:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+    - run: python -m pip install pytest pytest-mock pytest-xdist pygments ruff==0.17.8 -e .
+    - name: Undo parts of the code that only matter on Windows
+      shell: python
+      run: |
+        import re, subprocess, sys
+        from pathlib import Path
+
+        path = Path("pytest_ruff/__init__.py")
+        source = path.read_text(encoding="utf-8")
+        start = source.index("    with tempfile.TemporaryDirectory() as folder:")
+        end = source.index("def check_file(")
+        no_argfile = source[:start] + '''    command = [find_ruff_bin(), *args, *paths, "--force-exclude"]
+            child = Popen(command, stdout=PIPE, stderr=PIPE)
+            stdout, stderr = child.communicate()
+            return child.returncode == 1, stdout.decode()
+
+
+        ''' + source[end:]
+        mutations = {
+            "nothing changed": (source, "more_files or names_of_files"),
+            "all the paths in the command line": (no_argfile, "more_files"),
+            "argfile in the encoding of the system": (
+                source.replace(', encoding="utf-8")', ")"),
+                "names_of_files",
+            ),
+        }
+        for name, (code, tests) in mutations.items():
+            assert name == "nothing changed" or code != source
+            path.write_text(code, encoding="utf-8", newline="\n")
+            child = subprocess.run(
+                [sys.executable, "-m", "pytest", "-p", "no:ruff", "-q", "tests", "-k", tests],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            print("==========", name, "-> exit", child.returncode, flush=True)
+            for line in child.stdout.splitlines():
+                if line.startswith("FAILED tests") or re.match(r"\d+ (passed|failed)", line):
+                    print("   ", line[:220], flush=True)
+            if child.returncode not in (0, 1):
+                print(child.stdout[-3000:], child.stderr[-3000:], flush=True)
+        command = ["ruff", "check", *(f"C:\\{'x' * 200}\\{n}.py" for n in range(300))]
+        try:
+            subprocess.Popen(command)
+        except OSError as error:
+            print("a command line of", sum(map(len, command)), "characters:", repr(error), flush=True)
+
+  cache:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - { plugin: "0.5", ruff: "0.5.1" }
+        - { plugin: "branch", ruff: "0.5.1" }
+        - { plugin: "0.5", ruff: "0.5.2" }
+        - { plugin: "branch", ruff: "0.5.2" }
+        - { plugin: "branch", ruff: "0.17.8" }
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+    - name: Several processes of ruff that save the same cache
+      shell: python
+      run: |
+        import re, subprocess, sys, venv
+        from pathlib import Path
+
+        ROUNDS = 12
+        root = Path("..", "race").resolve()
+        project = root / "project"
+        body = "".join(f"\n\ndef function_{i}():\n    return {i}\n" for i in range(60))
+        for number in range(200):
+            file = project / f"package_{number // 10}" / f"module_{number}.py"
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(f"NUMBER = {number}\n" + body, newline="\n")
+            (file.parent / "__init__.py").touch()
+
+        def check(name, *packages):
+            folder = root / re.sub(r"\W+", "-", name)
+            venv.create(folder, with_pip=True, symlinks=sys.platform != "win32")
+            python = folder / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+            for package in packages:
+                subprocess.run([python, "-m", "pip", "install", "-q", *package.split()], check=True)
+            failed = denied = 0
+            seconds = []
+            for round in range(ROUNDS):
+                # A cache of its own for each round, so it always starts empty.
+                (project / "ruff.toml").write_text(f'cache-dir = ".cache-{folder.name}-{round}"\n')
+                child = subprocess.run(
+                    [python, "-m", "pytest", "--ruff", "--ruff-format", "-n", "8", "-q", "-p", "no:cacheprovider", "--tb=short"],
+                    cwd=project, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                last = child.stdout.strip().splitlines()[-1]
+                seconds.append(float(re.search(r"in ([\d.]+)s", last)[1]))
+                failed += int((re.search(r"(\d+) failed", last) or [0, 0])[1])
+                denied += len(re.findall("Access is denied", child.stdout))
+            print(f"{name}: {failed} failed tests in {ROUNDS} rounds, 'Access is denied' {denied} times, {min(seconds)} s the fastest", flush=True)
+
+        plugin = "pytest-ruff==0.5" if "${{ matrix.plugin }}" == "0.5" else str(Path.cwd())
+        check("plugin ${{ matrix.plugin }}, ruff ${{ matrix.ruff }}", f"pytest pytest-xdist {plugin}", "ruff==${{ matrix.ruff }}")
