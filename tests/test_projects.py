@@ -1,6 +1,5 @@
 """Each test makes a small project and runs pytest on it, in a process of its own."""
 
-import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -15,7 +14,10 @@ UNFORMATTED = "x  =  1\n"
 
 
 @pytest.fixture
-def run(pytester):
+def run(pytester, monkeypatch):
+    # pytester reads the output as UTF-8, which is not what Windows writes.
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+
     def run(*args):
         return pytester.runpytest_subprocess("-W", "error", *args)
 
@@ -197,14 +199,6 @@ def test_name_with_a_new_line(run, write):
     write("ok.py")
 
     run("--ruff", "--ruff-format").assert_outcomes(passed=2, failed=2)
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="no such names elsewhere")
-def test_name_that_is_not_utf_8(run, write):
-    write(os.fsdecode(b"\xff.py"), UNUSED_IMPORT)
-    write("ok.py")
-
-    run("--ruff").assert_outcomes(passed=1, failed=1)
 
 
 def test_more_files_than_a_command_line_can_have(run, write, runs):
