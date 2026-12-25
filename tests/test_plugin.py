@@ -1,30 +1,10 @@
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 import pytest_ruff
-
-
-def test_configure(mocker):
-    config = mocker.Mock(
-        cache={pytest_ruff.HISTKEY: mocker.sentinel.cache},
-        option=mocker.Mock(ruff=True),
-        stash=pytest.Stash(),
-    )
-    pytest_ruff.pytest_configure(config)
-    assert config.stash[pytest_ruff.MTIMES_KEY] == mocker.sentinel.cache
-
-
-def test_configure_without_ruff(mocker):
-    config = mocker.Mock(
-        option=mocker.Mock(ruff=False),
-        stash=pytest.Stash(),
-        # Mocking to `not hasattr(config, "cache")`.
-        spec=["addinivalue_line", "option", "stash"],
-    )
-    pytest_ruff.pytest_configure(config)
-    assert pytest_ruff.MTIMES_KEY not in config.stash
 
 
 def test_check_file():
@@ -37,6 +17,7 @@ def test_format_file():
         pytest_ruff.format_file("tests/assets/format_broken.py", None)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the script is for a shell")
 @pytest.mark.parametrize("command", ["check", "format"])
 @pytest.mark.parametrize(
     ("death", "status"), [("exit 101", "101"), ("kill -9 $$", "-9")]
@@ -164,7 +145,7 @@ def test_custom_ruff_config():
     )
     out, err = process.communicate()
     assert err.decode() == ""
-    assert "tests/assets/long_line.py ." in out.decode()
+    assert f"{Path('tests/assets/long_line.py')} ." in out.decode()
 
 
 def test_without_pytest_cache():
@@ -182,4 +163,4 @@ def test_without_pytest_cache():
     )
     out, err = process.communicate()
     assert err.decode() == ""
-    assert "tests/assets/ok.py ." in out.decode()
+    assert f"{Path('tests/assets/ok.py')} ." in out.decode()

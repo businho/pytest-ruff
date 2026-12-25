@@ -1,6 +1,7 @@
 """Each test makes a small project and runs pytest on it, in a process of its own."""
 
 import re
+import sys
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -25,9 +26,174 @@ def write(pytester):
     def write(path, text=""):
         file = pytester.path / path
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(text)
+        file.write_text(text, encoding="utf-8", newline="\n")
 
     return write
+
+
+@pytest.fixture
+def runs(pytester):
+    """Return a function that says which runs of ruff pytest did."""
+    pytester.makeconftest(
+        """
+        import pytest_ruff
+
+        collect_ignore = ["conftest.py"]
+        Popen = pytest_ruff.Popen
+
+
+        def log_and_run(command, **kwargs):
+            with open("runs", "a") as log:
+                log.write(command[1] + "\\n")
+            return Popen(command, **kwargs)
+
+
+        pytest_ruff.Popen = log_and_run
+        """
+    )
+    return lambda: sorted((pytester.path / "runs").read_text().split())
+
+
+def test_one_run_for_all_the_files(run, write, runs):
+    for name in ("a.py", "b.py", "folder/c.py"):
+        write(name)
+
+    result = run("--ruff", "--ruff-format")
+
+    result.assert_outcomes(passed=6)
+    assert runs() == ["check", "format"]
+
+
+@pytest.mark.parametrize("color", ["", "1"])
+def test_one_more_run_for_each_failure(run, write, runs, monkeypatch, color):
+    monkeypatch.setenv("FORCE_COLOR", color)
+    for name in ("a.py", "b.py", "folder/c.py"):
+        write(name)
+    write("folder/bad.py", UNUSED_IMPORT + UNFORMATTED)
+
+    result = run("--ruff", "--ruff-format")
+
+    result.assert_outcomes(passed=6, failed=2)
+    assert runs() == ["check", "check", "format", "format"]
+
+
+def test_one_run_for_each_worker(run, write, runs):
+    for number in range(8):
+        write(f"ok_{number}.py")
+    write("bad.py", UNUSED_IMPORT)
+
+    result = run("--ruff", "-n", "2")
+
+    result.assert_outcomes(passed=8, failed=1)
+    assert len(runs()) <= 3
+
+
+@pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
+def test_broken_configuration_of_one_folder(run, write, option):
+    # It stops ruff before the first file.
+    write("ok.py")
+    write("bad.py", UNUSED_IMPORT + UNFORMATTED)
+    write("broken/ruff.toml", "broken = 1\n")
+    write("broken/ok.py")
+
+    result = run(option)
+
+    result.assert_outcomes(passed=1, failed=2)
+    result.stdout.fnmatch_lines(["*unknown field `broken`*"])
+
+
+@pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
+def test_syntax_error_in_one_file(run, write, option):
+    write("ok.py")
+    write("bad.py", UNUSED_IMPORT + UNFORMATTED)
+    write("broken.py", "def f(:\n")
+
+    run(option).assert_outcomes(passed=1, failed=2)
+
+
+@pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "[]",
+        "bad.py would be reformatted",
+        '[{"filename": "bad.py"}]',
+        '[{"filename": "bad.py", "location": null}]',
+        "--- other.py\n+++ other.py\n",
+    ],
+)
+def test_output_that_the_plugin_does_not_know(run, write, pytester, option, output):
+    # It can make the tests slow, but it can't make them pass.
+    pytester.makeconftest(
+        f"""
+        import pytest_ruff
+
+        collect_ignore = ["conftest.py"]
+        run_ruff = pytest_ruff.run_ruff
+
+
+        def run_with_other_output(args, path, config_file):
+            failed, output = run_ruff(args, path, config_file)
+            return failed, {output!r} if str(path).startswith("@") else output
+
+
+        pytest_ruff.run_ruff = run_with_other_output
+        """
+    )
+    write("bad.py", UNUSED_IMPORT + UNFORMATTED)
+    write("ok.py")
+
+    run(option).assert_outcomes(passed=1, failed=1)
+
+
+def test_names_of_files(run, write, runs):
+    names = ["with space", "ünïcode", "@at", "#hash", "-dash", "quote's", "{a}[b]$c"]
+    for name in names:
+        write(f"ok/{name}.py")
+        write(f"bad/{name}.py", UNUSED_IMPORT + UNFORMATTED)
+
+    result = run("--ruff", "--ruff-format")
+
+    result.assert_outcomes(passed=2 * len(names), failed=2 * len(names))
+    assert len(runs()) == 2 + 2 * len(names)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no such names there")
+def test_name_with_a_new_line(run, write):
+    write("new\nline.py", UNUSED_IMPORT + UNFORMATTED)
+    write("ok.py")
+
+    run("--ruff", "--ruff-format").assert_outcomes(passed=2, failed=2)
+
+
+def test_more_files_than_a_command_line_can_have(run, write):
+    # The limit is 32,767 characters on Windows.
+    for number in range(300):
+        write(f"{number:0>110}.py")
+
+    run("--ruff").assert_outcomes(passed=300)
+
+
+@pytest.mark.parametrize("setting", ["fix", "fix-only"])
+def test_run_for_all_the_files_does_not_fix_them(run, write, pytester, setting):
+    write("ruff.toml", f"{setting} = true\n")
+    write("a.py", UNUSED_IMPORT)
+    write("b.py", UNUSED_IMPORT)
+    pytester.makeconftest(
+        """
+        collect_ignore = ["conftest.py"]
+
+
+        def pytest_runtest_teardown(item):
+            item.session.shouldstop = "after the first test"
+        """
+    )
+
+    run("--ruff").assert_outcomes(passed=1)
+
+    assert (pytester.path / "a.py").read_text() == ""
+    assert (pytester.path / "b.py").read_text() == UNUSED_IMPORT
 
 
 def test_format_without_lint(run, write):
@@ -83,13 +249,26 @@ def test_failure_is_the_output_of_ruff(run, write, pytester):
     assert "`os` imported but unused" in lint.text
     assert "Error" not in lint.text
     assert "Found" not in lint.text
-    # The first lines, because pytest can cut the message in the report.
-    assert lint.get("message").splitlines()[:2] == lint.text.splitlines()[:2]
-    assert not lint.get("message").endswith("\n")
     assert formatting.text.splitlines()[0] == "File would be reformatted"
     assert "\n-x  =  1\n" in formatting.text
     assert "\n+x = 1" in formatting.text
     assert formatting.get("message") == "File would be reformatted"
+
+
+def test_message_has_a_line_for_each_problem(run, write, pytester):
+    write("bad.py", "import os\nimport sys\n")
+    write("broken.py", "def f(:\n")
+
+    run("--ruff", "--junitxml=report.xml")
+
+    report = ET.parse(pytester.path / "report.xml")
+    lint, syntax = (failure.get("message") for failure in report.iter("failure"))
+    assert lint.split("\n") == [
+        "1:8: F401 `os` imported but unused",
+        "2:8: F401 `sys` imported but unused",
+    ]
+    # The name of the rule depends on the version of ruff.
+    assert re.match(r"1:7: (SyntaxError:|invalid-syntax) Expected ", syntax)
 
 
 def test_failure_has_every_line(run, write):
@@ -128,20 +307,28 @@ def test_failure_with_xdist(run, write):
 def test_summary_on_a_ci(run, write, monkeypatch, args):
     # pytest doesn't cut the messages of the summary there.
     monkeypatch.setenv("CI", "true")
-    write("bad.py", UNFORMATTED)
+    write("unformatted.py", UNFORMATTED)
+    write("unused.py", UNUSED_IMPORT)
 
-    result = run("--ruff-format", *args)
+    result = run("--ruff", "--ruff-format", *args)
 
-    result.stdout.fnmatch_lines(["FAILED bad.py::ruff-format*"])
-    assert result.outlines.count("+x = 1") == 1
+    title = result.stdout.str().index("short test summary info")
+    summary = result.stdout.str()[title:].splitlines()[1:-1]
+    assert [line.split(" - ")[0] for line in sorted(summary)] == [
+        "FAILED unformatted.py::ruff-format",
+        "FAILED unused.py::ruff",
+    ]
 
 
 def test_location_of_a_failure(run, write):
-    write("bad.py", UNFORMATTED)
+    write("unformatted.py", UNFORMATTED)
+    write("unused.py", "x = 1\n\nimport os\n")
 
-    result = run("--ruff-format", "--tb=line")
+    result = run("--ruff", "--ruff-format", "--tb=line")
 
-    result.stdout.fnmatch_lines(["*bad.py:1: File would be reformatted"])
+    result.stdout.fnmatch_lines(
+        ["*unformatted.py:1: File would be reformatted", "*unused.py:3: 3:*"]
+    )
 
 
 def test_format_of_a_syntax_error(run, write):
