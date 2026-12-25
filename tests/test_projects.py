@@ -57,6 +57,36 @@ def runs(pytester):
     return lambda: sorted((pytester.path / "runs").read_text().split())
 
 
+@pytest.fixture
+def change_batch(pytester):
+    """Return a function that changes the output of the runs for many files."""
+
+    def change_batch(expression):
+        pytester.makeconftest(
+            f"""
+            import pytest
+            import pytest_ruff
+
+            collect_ignore = ["conftest.py"]
+            run_ruff = pytest_ruff.run_ruff
+
+
+            def run_and_change(args, path, config_file):
+                failed, output = run_ruff(args, path, config_file)
+                if str(path).startswith("@"):
+                    open("changed", "w").close()
+                    output = {expression}
+                return failed, output
+
+
+            pytest_ruff.run_ruff = run_and_change
+            """
+        )
+
+    yield change_batch
+    assert (pytester.path / "changed").exists()
+
+
 def test_one_run_for_all_the_files(run, write, runs):
     for name in ("a.py", "b.py", "folder/c.py"):
         write(name)
@@ -104,26 +134,43 @@ def test_one_run_for_each_worker(run, write, runs):
 
 
 @pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
-def test_broken_configuration_of_one_folder(run, write, pytester, option):
-    # It stops ruff before the first file.
+@pytest.mark.parametrize(
+    ("name", "table"),
+    [("ruff.toml", ""), (".ruff.toml", ""), ("pyproject.toml", "tool.ruff.")],
+)
+def test_configurations_of_two_folders(
+    run, write, pytester, monkeypatch, option, name, table
+):
+    # In one run for both files, ruff would use the first configuration for app/bad.py.
+    write("ruff.toml", "line-length = 100\n")
+    write("shared/ok.py")
+    write(f"app/{name}", f'{table}line-length = 20\n{table}lint.select = ["E501"]\n')
+    write("app/bad.py", "numbers = [1, 2, 3, 4, 5]\n")
+    monkeypatch.chdir(pytester.path / "app")
+
+    run(option, ".", "../shared").assert_outcomes(passed=1, failed=1)
+
+
+@pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
+def test_broken_configuration_of_one_folder(run, write, option):
     write("ok.py")
     write("bad.py", UNUSED_IMPORT + UNFORMATTED)
     write("broken/ruff.toml", "broken = 1\n")
     write("broken/ok.py")
 
-    result = run(option, "--junitxml=report.xml")
+    result = run(option)
 
     result.assert_outcomes(passed=1, failed=2)
-    report = ET.parse(pytester.path / "report.xml")
-    bad, broken = (failure.get("message") for failure in report.iter("failure"))
-    assert "`os` imported but unused" in bad or bad == "File would be reformatted"
-    assert "unknown field `broken`" in broken
-    assert bad == bad.strip()
+    result.stdout.fnmatch_lines(["*unknown field `broken`*"])
+
+
+# In the next tests a.py is fine and comes first, so its test would have the error of
+# the batch.
 
 
 @pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
 def test_syntax_error_in_one_file(run, write, option):
-    write("ok.py")
+    write("a.py")
     write("bad.py", UNUSED_IMPORT + UNFORMATTED)
     write("broken.py", "def f(:\n")
 
@@ -142,28 +189,32 @@ def test_syntax_error_in_one_file(run, write, option):
         "--- other.py\n+++ other.py\n",
     ],
 )
-def test_output_that_the_plugin_does_not_know(run, write, pytester, option, output):
+def test_output_that_the_plugin_does_not_know(
+    run, write, pytester, change_batch, option, output
+):
     # It can make the tests slow, but it can't make them pass.
-    pytester.makeconftest(
-        f"""
-        import pytest_ruff
-
-        collect_ignore = ["conftest.py"]
-        run_ruff = pytest_ruff.run_ruff
-
-
-        def run_with_other_output(args, path, config_file):
-            failed, output = run_ruff(args, path, config_file)
-            return failed, {output!r} if str(path).startswith("@") else output
-
-
-        pytest_ruff.run_ruff = run_with_other_output
-        """
-    )
+    change_batch(repr(output))
+    write("a.py")
     write("bad.py", UNUSED_IMPORT + UNFORMATTED)
-    write("ok.py")
 
-    run(option).assert_outcomes(passed=1, failed=1)
+    run(option, "--junitxml=report.xml").assert_outcomes(passed=1, failed=1)
+
+    report = ET.parse(pytester.path / "report.xml")
+    (message,) = [failure.get("message") for failure in report.iter("failure")]
+    assert (
+        "`os` imported but unused" in message or message == "File would be reformatted"
+    )
+    assert not message.endswith("\n")
+
+
+@pytest.mark.parametrize("option", ["--ruff", "--ruff-format"])
+def test_path_that_the_plugin_does_not_know(run, write, change_batch, option):
+    change_batch("output.replace('bad_1.py', 'other.py')")
+    write("a.py")
+    write("bad_1.py", UNUSED_IMPORT + UNFORMATTED)
+    write("bad_2.py", UNUSED_IMPORT + UNFORMATTED)
+
+    run(option).assert_outcomes(passed=1, failed=2)
 
 
 def test_without_a_folder_for_temporary_files(run, write, pytester):
@@ -175,10 +226,32 @@ def test_without_a_folder_for_temporary_files(run, write, pytester):
         tempfile.tempdir = "missing"
         """
     )
+    write("a.py")
     write("bad.py", UNUSED_IMPORT)
-    write("ok.py")
 
     run("--ruff").assert_outcomes(passed=1, failed=1)
+
+
+def test_batch_that_takes_too_long(run, write, change_batch):
+    # pytest-timeout raises this in the first test, and the others don't wait again.
+    change_batch("pytest.fail('Timeout')")
+    for name in ("a.py", "b.py", "c.py"):
+        write(name)
+
+    run("--ruff").assert_outcomes(passed=2, failed=1)
+
+
+@pytest.mark.parametrize("change", ["write_text('import os\\n')", "unlink()"])
+def test_file_that_a_test_changes(run, write, change):
+    # The tests run in the order of the names, and the one of a.py starts the batch.
+    write("a.py")
+    write(
+        "b_test.py",
+        f"from pathlib import Path\n\n\ndef test_b():\n    Path('c.py').{change}\n",
+    )
+    write("c.py")
+
+    run("--ruff").assert_outcomes(passed=3, failed=1)
 
 
 def test_names_of_files(run, write, runs):
@@ -196,9 +269,25 @@ def test_names_of_files(run, write, runs):
 @pytest.mark.skipif(sys.platform == "win32", reason="no such names there")
 def test_name_with_a_new_line(run, write):
     write("new\nline.py", UNUSED_IMPORT + UNFORMATTED)
+    # ruff would find both parts of the name.
+    write("new/ok.py")
+    write("line.py")
+
+    run("--ruff", "--ruff-format").assert_outcomes(passed=4, failed=2)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the names are always in UTF-8")
+def test_name_in_the_encoding_of_the_system(run, write, runs, monkeypatch):
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("PYTHONCOERCECLOCALE", "0")
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    write("ünïcode.py")
     write("ok.py")
 
-    run("--ruff", "--ruff-format").assert_outcomes(passed=2, failed=2)
+    # The cache of pytest can't have such a name.
+    run("--ruff", "-p", "no:cacheprovider").assert_outcomes(passed=2)
+
+    assert runs() == ["check"]
 
 
 def test_more_files_than_a_command_line_can_have(run, write, runs):

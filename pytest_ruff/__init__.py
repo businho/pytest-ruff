@@ -8,7 +8,7 @@ from subprocess import PIPE, Popen
 import pytest
 from ruff.__main__ import find_ruff_bin
 
-BATCHES_KEY = pytest.StashKey[dict[type, dict]]()
+BATCHES_KEY = pytest.StashKey[dict[tuple, dict]]()
 # A configuration can ask ruff to fix the files, but a test only checks them.
 CHECK = ("check", "--no-fix", "--no-fix-only")
 UNFORMATTED = "File would be reformatted"
@@ -93,6 +93,19 @@ class RuffFile(pytest.File):
         return collection
 
 
+def config_folder(path):
+    """Return the nearest folder with a file that can have a configuration of ruff."""
+    for folder in path.parents:
+        for name in (".ruff.toml", "ruff.toml", "pyproject.toml"):
+            if os.path.isfile(f"{folder}/{name}"):
+                return folder
+
+
+def file_version(path):
+    """Return a key that is another one after a test changes the file."""
+    return str(path), path.stat().st_mtime_ns
+
+
 def run_ruff(args, path, config_file):
     """Run ruff on a file and return if it found a problem, and its output."""
     command = [find_ruff_bin(), *args, path, "--force-exclude"]
@@ -114,7 +127,7 @@ def run_ruff_on_many(args, paths, config_file):
     """Run ruff once on files that can be too many for a command line."""
     with tempfile.TemporaryDirectory() as folder:
         argfile = Path(folder, "paths")
-        argfile.write_text("\n".join(paths), encoding="utf-8")
+        argfile.write_bytes(os.fsencode("\n".join(paths)))
         return run_ruff(args, f"@{argfile}", config_file)
 
 
@@ -142,6 +155,9 @@ class RuffItem(pytest.Item):
         super().__init__(*k, **kwargs)
         self.add_marker("ruff")
         self._config_file = config_file
+        # A batch has the files with the same configuration. With two of them in a run,
+        # ruff can use the configuration of a folder for the files of the other.
+        self._group = type(self), config_folder(self.path)
         # Some plugins read the fixtures of every item, not only of functions.
         self.funcargs = {}
 
@@ -149,33 +165,37 @@ class RuffItem(pytest.Item):
         return [node for node in super().listchain() if node not in self.left_out]
 
     def runtest(self):
-        problems = self.batch().get(str(self.path))
+        problems = self.batch().get(file_version(self.path))
         # The batch can only say that a file is fine. A file with problems, or that is
         # not there, gets a run of its own, which decides and has the whole text.
         if problems != []:
             self.handler(self.path, problems)
 
     def batch(self):
-        """Return the problems in the files of all the items, from one run of ruff."""
+        """Return the problems in the files of the group, from one run of ruff."""
         batches = self.session.stash.setdefault(BATCHES_KEY, {})
-        kind = type(self)
-        if kind not in batches:
-            items = [item for item in self.session.items if type(item) is kind]
-            batches[kind] = self.run_batch([str(item.path) for item in items])
-        return batches[kind]
+        if self._group not in batches:
+            # If pytest-timeout stops the run, the next test doesn't repeat it.
+            batches[self._group] = {}
+            items = [item for item in self.session.items if isinstance(item, RuffItem)]
+            paths = [item.path for item in items if item._group == self._group]
+            batches[self._group] = self.run_batch(paths)
+        return batches[self._group]
 
     def run_batch(self, paths):
         """Run ruff once on the files and return a list of problems for each one.
 
-        Return nothing if that is not clear. For example, ruff stops at a broken
-        configuration, which can be the one of a single folder.
+        Return nothing if that is not clear. For example, a syntax error in one file
+        stops "ruff format".
         """
-        problems = {path: [] for path in paths}
         try:
-            failed, output = run_ruff_on_many(self.batch_args, paths, self._config_file)
+            # ruff gets a list with a path in each line.
+            files = {str(p): file_version(p) for p in paths if "\n" not in str(p)}
+            problems = {file: [] for file in files.values()}
+            failed, output = run_ruff_on_many(self.batch_args, files, self._config_file)
             if failed:
                 for path, *problem in self.read_batch(output):
-                    problems[os.path.abspath(path)].append(problem)
+                    problems[files[os.path.abspath(path)]].append(problem)
         except (RuffError, OSError, LookupError, TypeError, ValueError):
             return {}
         if failed and not any(problems.values()):
