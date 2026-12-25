@@ -55,9 +55,11 @@ def pytest_collection_finish(session):
             with_tests.update(item.listchain())
     for item in session.items:
         if isinstance(item, RuffItem):
+            # The whole chain. item.listchain() lacks what a previous call of this
+            # hook left out, and "pytest -f" calls it twice.
             item.left_out = {
                 node
-                for node in item.listchain()
+                for node in pytest.Item.listchain(item)
                 if isinstance(node, pytest.Package) and node not in with_tests
             }
 
@@ -109,7 +111,7 @@ def run_ruff(args, path, config_file):
 
     if child.returncode not in (0, 1):
         raise RuffError(
-            stderr + stdout or f"ruff {args[0]} exited with status {child.returncode}"
+            f"ruff {args[0]} exited with status {child.returncode}\n{stderr}{stdout}"
         )
 
     return child.returncode == 1, stdout
@@ -160,12 +162,22 @@ class RuffItem(pytest.Item):
             ruffmtimes[str(self.path)] = self._ruffmtime
 
     def repr_failure(self, excinfo):
-        if isinstance(excinfo.value, RuffError):
-            return str(excinfo.value)
-        return super().repr_failure(excinfo)
+        if not isinstance(excinfo.value, RuffError):
+            return super().repr_failure(excinfo)
+
+        output = str(excinfo.value)
+        failure = excinfo.getrepr(style="value")
+        if failure.reprcrash is None:  # Before pytest 7.4.
+            return output
+        # What the summary shows. On a CI, pytest doesn't cut it to one line.
+        failure.reprcrash.message = output.partition("\n")[0]
+        failure.reprcrash.path = str(self.path)
+        failure.reprcrash.lineno = 1
+        return failure
 
     def reportinfo(self):
-        return (self.path, None, f"[{self.name}] {self.parent.nodeid}")
+        # pytest needs a line, even if it is the first one, to report a skipped test.
+        return (self.path, 0, f"[{self.name}] {self.parent.nodeid}")
 
     def handler(self, path):
         return check_file(path, self._config_file)

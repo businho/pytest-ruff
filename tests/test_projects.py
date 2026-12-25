@@ -46,12 +46,14 @@ def test_format_without_lint(run, write):
 )
 def test_ruff_that_dies(mocker, tmp_path, function, command, status):
     ruff = tmp_path / "ruff"
-    ruff.write_text(f"#!/bin/sh\n{command}\n")
+    ruff.write_text(f"#!/bin/sh\necho a warning >&2\n{command}\n")
     ruff.chmod(0o755)
     mocker.patch("pytest_ruff.find_ruff_bin", return_value=str(ruff))
 
-    with pytest.raises(pytest_ruff.RuffError, match=f"exited with status {status}$"):
+    with pytest.raises(pytest_ruff.RuffError) as error:
         getattr(pytest_ruff, function)("tests/assets/ok.py", None)
+
+    assert f"exited with status {status}\na warning\n" in str(error.value)
 
 
 def test_stub_file(run, write):
@@ -100,7 +102,7 @@ def test_failure_is_the_output_of_ruff(run, write, pytester):
     assert "Found" not in lint
     assert formatting.splitlines()[0] == "File would be reformatted"
     assert "\n-x  =  1\n" in formatting
-    assert "\n+x = 1\n" in formatting
+    assert "\n+x = 1" in formatting
 
 
 def test_failure_with_xdist(run, write):
@@ -112,6 +114,27 @@ def test_failure_with_xdist(run, write):
     result.stdout.fnmatch_lines(["*F401*`os` imported but unused*"])
     # The last line of a traceback has it.
     result.stdout.no_fnmatch_line("*RuffError*")
+
+
+@pytest.mark.parametrize("args", [[], ["-n", "1"]])
+def test_summary_on_a_ci(run, write, monkeypatch, args):
+    # pytest doesn't cut the messages of the summary there.
+    monkeypatch.setenv("CI", "true")
+    write("bad.py", UNFORMATTED)
+
+    result = run("--ruff-format", *args)
+
+    result.stdout.fnmatch_lines(["FAILED bad.py::ruff-format*"])
+    assert result.outlines.count("+x = 1") == 1
+
+
+@pytest.mark.skipif(pytest.version_tuple < (7, 4), reason="there is no location")
+def test_location_of_a_failure(run, write):
+    write("bad.py", UNFORMATTED)
+
+    result = run("--ruff-format", "--tb=line")
+
+    result.stdout.fnmatch_lines(["*bad.py:1: File would be reformatted"])
 
 
 def test_format_of_a_syntax_error(run, write):
@@ -155,8 +178,27 @@ def test_package_is_not_imported(run, write):
     result.stdout.no_fnmatch_line("*no database*")
 
 
-def test_package_with_tests_is_set_up_once(run, write, pytester):
-    write("package/__init__.py")
+def test_package_is_not_imported_after_a_second_collection_finish(run, write):
+    # `pytest -f`, of pytest-xdist, calls the hook twice.
+    write(
+        "conftest.py",
+        """\
+def pytest_runtestloop(session):
+    session.config.hook.pytest_collection_finish(session=session)
+""",
+    )
+    write("package/__init__.py", 'raise RuntimeError("no database")\n')
+    write("package/module.py")
+
+    run("--ruff").assert_outcomes(passed=3)
+
+
+@pytest.mark.parametrize(
+    "tests", [("test_a.py", "test_b.py"), ("a/test_a.py", "z/test_z.py")]
+)
+def test_package_with_tests_is_set_up_once(run, write, pytester, tests):
+    for folder in ("package", "package/a", "package/z"):
+        write(f"{folder}/__init__.py")
     write(
         "package/conftest.py",
         """\
@@ -169,12 +211,13 @@ def database():
         log.write("start\\n")
 """,
     )
-    write("package/test_a.py", "def test_a(database):\n    pass\n")
-    write("package/test_b.py", "def test_b(database):\n    pass\n")
+    write("package/module.py")
+    for test in tests:
+        write(f"package/{test}", "def test(database):\n    pass\n")
 
     result = run("--ruff")
 
-    result.assert_outcomes(passed=6)
+    result.assert_outcomes(passed=9)
     assert (pytester.path / "log").read_text() == "start\n"
 
 
@@ -190,6 +233,22 @@ def pytest_runtest_makereport(item):
     write("bad.py", UNUSED_IMPORT)
 
     run("--ruff").assert_outcomes(passed=1, failed=1)
+
+
+def test_skipped_by_a_mark(run, write):
+    write(
+        "conftest.py",
+        """\
+import pytest
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        item.add_marker(pytest.mark.skip)
+""",
+    )
+
+    run("--ruff", "--ruff-format").assert_outcomes(skipped=2)
 
 
 def test_without_legacy_paths(run, write):

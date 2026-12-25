@@ -18,13 +18,13 @@ pytest --ruff --ruff-format
 * `--ruff-format` adds a test for each file, which fails when `ruff format` would change it, and shows the diff.
 * `--ruff-config=path/to/ruff.toml` makes both use this configuration file.
 
-Each option also works alone. `-m ruff` runs only these tests, and `-m "not ruff"` runs all the others.
+`--ruff` and `--ruff-format` also work alone. `-m ruff` runs only these tests, and `-m "not ruff"` runs all the others.
 
 ## Configuration
 
 You can override ruff configuration options by placing a `pyproject.toml` or `ruff.toml` file in your project directory, like when using standalone ruff.
 
-The plugin checks the `.py` and `.pyi` files that pytest finds, except the ones that ruff is configured to exclude. If `testpaths` only has the folder of the tests, add the folder of the source code to it:
+The plugin checks the `.py` and `.pyi` files that pytest finds, except the ones that ruff is configured to exclude. The `include` setting of ruff has no effect here, because ruff gets each file by its name. If `testpaths` only has the folder of the tests, add the folder of the source code to it:
 
 ```toml
 [tool.pytest.ini_options]
