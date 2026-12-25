@@ -97,7 +97,7 @@ def config_folder(path):
     """Return the nearest folder with a file that can have a configuration of ruff."""
     for folder in path.parents:
         for name in (".ruff.toml", "ruff.toml", "pyproject.toml"):
-            if os.path.isfile(f"{folder}/{name}"):
+            if os.path.isfile(os.path.join(folder, name)):
                 return folder
 
 
@@ -155,8 +155,8 @@ class RuffItem(pytest.Item):
         super().__init__(*k, **kwargs)
         self.add_marker("ruff")
         self._config_file = config_file
-        # A batch has the files with the same configuration. With two of them in a run,
-        # ruff can use the configuration of a folder for the files of the other.
+        # Only files with the same configuration share a batch, because in one run ruff
+        # can use the configuration of a folder for the files of another.
         self._group = type(self), config_folder(self.path)
         # Some plugins read the fixtures of every item, not only of functions.
         self.funcargs = {}
@@ -166,8 +166,8 @@ class RuffItem(pytest.Item):
 
     def runtest(self):
         problems = self.batch().get(file_version(self.path))
-        # The batch can only say that a file is fine. A file with problems, or that is
-        # not there, gets a run of its own, which decides and has the whole text.
+        # The batch can only say that a file is fine. Any other file, or one that changed
+        # after it, gets a run of its own, which decides and has the whole text.
         if problems != []:
             self.handler(self.path, problems)
 
