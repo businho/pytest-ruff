@@ -1,17 +1,10 @@
-from subprocess import Popen, PIPE
+from subprocess import PIPE, Popen
 
 import pytest
-
 from ruff.__main__ import find_ruff_bin
 
-from pytest_ruff._pytest_compat import (
-    get_stash,
-    make_path_kwargs,
-    set_stash,
-    PYTEST_VER,
-)
-
 HISTKEY = "ruff/mtimes"
+MTIMES_KEY = pytest.StashKey[dict[str, float]]()
 
 
 def pytest_addoption(parser):
@@ -34,32 +27,18 @@ def pytest_configure(config):
     if not config.option.ruff or not hasattr(config, "cache"):
         return
 
-    set_stash(config, config.cache.get(HISTKEY, {}))
+    config.stash[MTIMES_KEY] = config.cache.get(HISTKEY, {})
 
 
-if PYTEST_VER >= (7, 0):
+def pytest_collect_file(file_path, parent):
+    config = parent.config
+    if not config.option.ruff:
+        return
 
-    def pytest_collect_file(file_path, parent, fspath=None):
-        config = parent.config
-        if not config.option.ruff:
-            return
+    if file_path.suffix != ".py":
+        return
 
-        if file_path.suffix != ".py":
-            return
-
-        return RuffFile.from_parent(parent, **make_path_kwargs(file_path))
-
-else:
-
-    def pytest_collect_file(path, parent, fspath=None):
-        config = parent.config
-        if not config.option.ruff:
-            return
-
-        if path.ext != ".py":
-            return
-
-        return RuffFile.from_parent(parent, **make_path_kwargs(path))
+    return RuffFile.from_parent(parent, path=file_path)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -72,7 +51,7 @@ def pytest_sessionfinish(session, exitstatus):
     # It works fine if pytest-xdist is not being used.
     if not hasattr(config, "workerinput"):
         cache = config.cache.get(HISTKEY, {})
-        cache.update(get_stash(config))
+        cache.update(config.stash[MTIMES_KEY])
         config.cache.set(HISTKEY, cache)
 
 
@@ -110,7 +89,7 @@ def check_file(path, config_file):
         "--force-exclude",
     ]
     if config_file:
-        command.append("--config={}".format(config_file))
+        command.append(f"--config={config_file}")
     child = Popen(command, stdout=PIPE, stderr=PIPE)
     stdout, stderr = child.communicate()
 
@@ -125,7 +104,7 @@ def format_file(path, config_file):
     ruff = find_ruff_bin()
     command = [ruff, "format", path, "--quiet", "--check", "--force-exclude"]
     if config_file:
-        command.append("--config={}".format(config_file))
+        command.append(f"--config={config_file}")
     with Popen(command) as child:
         pass
 
@@ -150,7 +129,7 @@ class RuffItem(pytest.Item):
         self._config_file = config_file
 
     def setup(self):
-        ruffmtimes = get_stash(self.config)
+        ruffmtimes = self.config.stash.get(MTIMES_KEY, None)
         self._ruffmtime = self.fspath.mtime()
         if ruffmtimes:
             old = ruffmtimes.get(str(self.fspath))
@@ -160,7 +139,7 @@ class RuffItem(pytest.Item):
     def runtest(self):
         self.handler(path=self.fspath)
 
-        ruffmtimes = get_stash(self.config)
+        ruffmtimes = self.config.stash.get(MTIMES_KEY, None)
         if ruffmtimes:
             ruffmtimes[str(self.fspath)] = self._ruffmtime
 
