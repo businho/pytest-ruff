@@ -47,6 +47,18 @@ def test_pytest_ruff():
     assert "`os` imported but unused" in out_utf8
 
 
+def test_pytest_without_ruff_options():
+    process = subprocess.Popen(
+        [sys.executable, "-m", "pytest", "tests/assets/check_broken.py"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = process.communicate()
+    assert err.decode() == ""
+    assert "no tests ran" in out.decode()
+    assert process.returncode == pytest.ExitCode.NO_TESTS_COLLECTED
+
+
 def test_pytest_ruff_format():
     out, err = subprocess.Popen(
         [
