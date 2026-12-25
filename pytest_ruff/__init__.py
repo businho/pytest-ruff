@@ -110,8 +110,9 @@ def run_ruff(args, path, config_file):
     stdout, stderr = (output.decode() for output in child.communicate())
 
     if child.returncode not in (0, 1):
+        # The status is the last line, because the summary shows the first one.
         raise RuffError(
-            f"ruff {args[0]} exited with status {child.returncode}\n{stderr}{stdout}"
+            f"{stderr}{stdout}ruff {args[0]} exited with status {child.returncode}"
         )
 
     return child.returncode == 1, stdout

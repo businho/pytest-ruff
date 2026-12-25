@@ -46,14 +46,16 @@ def test_format_without_lint(run, write):
 )
 def test_ruff_that_dies(mocker, tmp_path, function, command, status):
     ruff = tmp_path / "ruff"
-    ruff.write_text(f"#!/bin/sh\necho a warning >&2\n{command}\n")
+    ruff.write_text(f"#!/bin/sh\necho error: a reason >&2\n{command}\n")
     ruff.chmod(0o755)
     mocker.patch("pytest_ruff.find_ruff_bin", return_value=str(ruff))
 
     with pytest.raises(pytest_ruff.RuffError) as error:
         getattr(pytest_ruff, function)("tests/assets/ok.py", None)
 
-    assert f"exited with status {status}\na warning\n" in str(error.value)
+    first, last = str(error.value).splitlines()
+    assert first == "error: a reason"
+    assert last.endswith(f"exited with status {status}")
 
 
 def test_stub_file(run, write):
