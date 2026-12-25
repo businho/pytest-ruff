@@ -35,6 +35,7 @@ ruff = "pytest_ruff"
 dev = [
     "pytest-cov>=7.1.0",
     "pytest-mock>=3.17.0",
+    "pytest-xdist>=3.9.0",
 ]
 
 [build-system]

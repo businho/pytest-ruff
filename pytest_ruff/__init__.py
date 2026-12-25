@@ -31,14 +31,35 @@ def pytest_configure(config):
 
 
 def pytest_collect_file(file_path, parent):
-    config = parent.config
-    if not config.option.ruff:
+    option = parent.config.option
+    if not (option.ruff or option.ruff_format):
         return
 
-    if file_path.suffix != ".py":
+    if file_path.suffix not in (".py", ".pyi"):
         return
 
     return RuffFile.from_parent(parent, path=file_path)
+
+
+def pytest_collection_finish(session):
+    """Leave the packages without tests out of the setup of the ruff items.
+
+    pytest sets up every parent of an item, and to set up a package is to import
+    its __init__.py, which can need what is not there to check a file. A package
+    with tests stays, because pytest tears down the fixtures of a package before
+    an item that is not in it.
+    """
+    with_tests = set()
+    for item in session.items:
+        if not isinstance(item, RuffItem):
+            with_tests.update(item.listchain())
+    for item in session.items:
+        if isinstance(item, RuffItem):
+            item.left_out = {
+                node
+                for node in item.listchain()
+                if isinstance(node, pytest.Package) and node not in with_tests
+            }
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -72,86 +93,86 @@ class RuffFile(pytest.File):
         if self.config.option.ruff_format:
             collection.append(
                 RuffFormatItem.from_parent(
-                    self, name="ruff::format", config_file=config_file
+                    self, name="ruff-format", config_file=config_file
                 )
             )
         return collection
 
 
-def check_file(path, config_file):
-    ruff = find_ruff_bin()
-    command = [
-        ruff,
-        "check",
-        path,
-        "--quiet",
-        "--output-format=full",
-        "--force-exclude",
-    ]
+def run_ruff(args, path, config_file):
+    """Run ruff on a file and return if it found a problem, and its output."""
+    command = [find_ruff_bin(), *args, path, "--force-exclude"]
     if config_file:
         command.append(f"--config={config_file}")
     child = Popen(command, stdout=PIPE, stderr=PIPE)
-    stdout, stderr = child.communicate()
+    stdout, stderr = (output.decode() for output in child.communicate())
 
-    if child.returncode == 1:
-        raise RuffError(stdout.decode())
+    if child.returncode not in (0, 1):
+        raise RuffError(
+            stderr + stdout or f"ruff {args[0]} exited with status {child.returncode}"
+        )
 
-    if child.returncode == 2:
-        raise RuffError(stderr.decode())
+    return child.returncode == 1, stdout
+
+
+def check_file(path, config_file):
+    failed, output = run_ruff(
+        ["check", "--quiet", "--output-format=full"], path, config_file
+    )
+    if failed:
+        raise RuffError(output)
 
 
 def format_file(path, config_file):
-    ruff = find_ruff_bin()
-    command = [ruff, "format", path, "--quiet", "--check", "--force-exclude"]
-    if config_file:
-        command.append(f"--config={config_file}")
-    with Popen(command) as child:
-        pass
-
-    if child.returncode == 1:
-        raise RuffError("File would be reformatted")
-
-    if child.returncode == 2:
-        raise RuffError("Ruff terminated abnormally")
-
-
-def pytest_exception_interact(node, call, report):
-    if isinstance(call.excinfo.value, RuffError):
-        report.longrepr = str(call.excinfo.value)
+    failed, diff = run_ruff(["format", "--diff"], path, config_file)
+    if failed:
+        raise RuffError(f"File would be reformatted\n{diff}")
 
 
 class RuffItem(pytest.Item):
     name = "ruff"
+    # The packages that pytest doesn't set up for this item.
+    left_out = frozenset()
 
     def __init__(self, *k, config_file, **kwargs):
         super().__init__(*k, **kwargs)
         self.add_marker("ruff")
         self._config_file = config_file
+        # Some plugins read the fixtures of every item, not only of functions.
+        self.funcargs = {}
+
+    def listchain(self):
+        return [node for node in super().listchain() if node not in self.left_out]
 
     def setup(self):
         ruffmtimes = self.config.stash.get(MTIMES_KEY, None)
-        self._ruffmtime = self.fspath.mtime()
+        self._ruffmtime = self.path.stat().st_mtime
         if ruffmtimes:
-            old = ruffmtimes.get(str(self.fspath))
+            old = ruffmtimes.get(str(self.path))
             if old == self._ruffmtime:
                 pytest.skip("file previously passed ruff checks")
 
     def runtest(self):
-        self.handler(path=self.fspath)
+        self.handler(path=self.path)
 
         ruffmtimes = self.config.stash.get(MTIMES_KEY, None)
         if ruffmtimes:
-            ruffmtimes[str(self.fspath)] = self._ruffmtime
+            ruffmtimes[str(self.path)] = self._ruffmtime
+
+    def repr_failure(self, excinfo):
+        if isinstance(excinfo.value, RuffError):
+            return str(excinfo.value)
+        return super().repr_failure(excinfo)
 
     def reportinfo(self):
-        return (self.fspath, None, "")
+        return (self.path, None, f"[{self.name}] {self.parent.nodeid}")
 
     def handler(self, path):
         return check_file(path, self._config_file)
 
 
 class RuffFormatItem(RuffItem):
-    name = "ruff::format"
+    name = "ruff-format"
 
     def handler(self, path):
         return format_file(path, self._config_file)
