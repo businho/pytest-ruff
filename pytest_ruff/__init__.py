@@ -1,10 +1,17 @@
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
 from subprocess import PIPE, Popen
 
 import pytest
 from ruff.__main__ import find_ruff_bin
 
-HISTKEY = "ruff/mtimes"
-MTIMES_KEY = pytest.StashKey[dict[str, float]]()
+BATCHES_KEY = pytest.StashKey[dict[tuple, dict]]()
+# A configuration can ask ruff to fix the files, but a test only checks them.
+CHECK = ("check", "--no-fix", "--no-fix-only")
+UNFORMATTED = "File would be reformatted"
 
 
 def pytest_addoption(parser):
@@ -23,11 +30,6 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "ruff: Tests which run ruff.")
-
-    if not config.option.ruff or not hasattr(config, "cache"):
-        return
-
-    config.stash[MTIMES_KEY] = config.cache.get(HISTKEY, {})
 
 
 def pytest_collect_file(file_path, parent):
@@ -64,26 +66,12 @@ def pytest_collection_finish(session):
             }
 
 
-def pytest_sessionfinish(session, exitstatus):
-    config = session.config
-
-    if not config.option.ruff or not hasattr(config, "cache"):
-        return
-
-    # Update cache only in pytest-xdist controller.
-    # It works fine if pytest-xdist is not being used.
-    if not hasattr(config, "workerinput"):
-        cache = config.cache.get(HISTKEY, {})
-        cache.update(config.stash[MTIMES_KEY])
-        config.cache.set(HISTKEY, cache)
-
-
 class RuffError(Exception):
-    """What ruff said, and the details that are too long for a summary."""
+    """What ruff said, and the line and a description of each problem, for a summary."""
 
-    def __init__(self, message, details=""):
-        super().__init__(message)
-        self.details = details
+    def __init__(self, message, problems=None):
+        super().__init__(message.rstrip())
+        self.problems = problems or [(1, str(self))]
 
 
 class RuffFile(pytest.File):
@@ -105,6 +93,19 @@ class RuffFile(pytest.File):
         return collection
 
 
+def config_folder(path):
+    """Return the nearest folder with a file that can have a configuration of ruff."""
+    for folder in path.parents:
+        for name in (".ruff.toml", "ruff.toml", "pyproject.toml"):
+            if os.path.isfile(os.path.join(folder, name)):
+                return folder
+
+
+def file_version(path):
+    """Return a key that is another one after a test changes the file."""
+    return str(path), path.stat().st_mtime_ns
+
+
 def run_ruff(args, path, config_file):
     """Run ruff on a file and return if it found a problem, and its output."""
     command = [find_ruff_bin(), *args, path, "--force-exclude"]
@@ -122,22 +123,31 @@ def run_ruff(args, path, config_file):
     return child.returncode == 1, stdout
 
 
-def check_file(path, config_file):
+def run_ruff_on_many(args, paths, config_file):
+    """Run ruff once on files that can be too many for a command line."""
+    with tempfile.TemporaryDirectory() as folder:
+        argfile = Path(folder, "paths")
+        argfile.write_bytes(os.fsencode("\n".join(paths)))
+        return run_ruff(args, f"@{argfile}", config_file)
+
+
+def check_file(path, config_file, problems=None):
     failed, output = run_ruff(
-        ["check", "--quiet", "--output-format=full"], path, config_file
+        [*CHECK, "--quiet", "--output-format=full"], path, config_file
     )
     if failed:
-        raise RuffError(output)
+        raise RuffError(output, problems)
 
 
 def format_file(path, config_file):
     failed, diff = run_ruff(["format", "--diff"], path, config_file)
     if failed:
-        raise RuffError("File would be reformatted", diff)
+        raise RuffError(f"{UNFORMATTED}\n{diff}", [(1, UNFORMATTED)])
 
 
 class RuffItem(pytest.Item):
     name = "ruff"
+    batch_args = (*CHECK, "--output-format=json")
     # The packages that pytest doesn't set up for this item.
     left_out = frozenset()
 
@@ -145,26 +155,65 @@ class RuffItem(pytest.Item):
         super().__init__(*k, **kwargs)
         self.add_marker("ruff")
         self._config_file = config_file
+        # Only files with the same configuration share a batch, because in one run ruff
+        # can use the configuration of a folder for the files of another.
+        self._group = type(self), config_file, config_folder(self.path)
         # Some plugins read the fixtures of every item, not only of functions.
         self.funcargs = {}
 
     def listchain(self):
         return [node for node in super().listchain() if node not in self.left_out]
 
-    def setup(self):
-        ruffmtimes = self.config.stash.get(MTIMES_KEY, None)
-        self._ruffmtime = self.path.stat().st_mtime
-        if ruffmtimes:
-            old = ruffmtimes.get(str(self.path))
-            if old == self._ruffmtime:
-                pytest.skip("file previously passed ruff checks")
-
     def runtest(self):
-        self.handler(path=self.path)
+        problems = self.batch().get(file_version(self.path))
+        # The batch can only say that a file is fine. Any other file, or one that changed
+        # after it, gets a run of its own, which decides and has the whole text.
+        if problems != []:
+            self.handler(self.path, problems)
 
-        ruffmtimes = self.config.stash.get(MTIMES_KEY, None)
-        if ruffmtimes:
-            ruffmtimes[str(self.path)] = self._ruffmtime
+    def batch(self):
+        """Return the problems in the files of the group, from one run of ruff."""
+        batches = self.session.stash.setdefault(BATCHES_KEY, {})
+        if self._group not in batches:
+            # If pytest-timeout stops the run, the next test doesn't repeat it.
+            batches[self._group] = {}
+            items = [item for item in self.session.items if isinstance(item, RuffItem)]
+            paths = [item.path for item in items if item._group == self._group]
+            batches[self._group] = self.run_batch(paths)
+        return batches[self._group]
+
+    def run_batch(self, paths):
+        """Run ruff once on the files and return a list of problems for each one.
+
+        Return nothing if that is not clear. For example, a syntax error in one file
+        stops "ruff format".
+        """
+        try:
+            # ruff gets a list with a path in each line.
+            files = {str(p): file_version(p) for p in paths if "\n" not in str(p)}
+            problems = {file: [] for file in files.values()}
+            failed, output = run_ruff_on_many(self.batch_args, files, self._config_file)
+            if failed:
+                for path, *problem in self.read_batch(output):
+                    problems[files[os.path.abspath(path)]].append(problem)
+        except (RuffError, OSError, LookupError, TypeError, ValueError):
+            return {}
+        if failed and not any(problems.values()):
+            return {}
+        return problems
+
+    @staticmethod
+    def read_batch(output):
+        """Yield the path, the line and a description of each problem."""
+        for problem in json.loads(output):
+            row, column = problem["location"]["row"], problem["location"]["column"]
+            # Old versions of ruff have no code for a syntax error.
+            code = f"{problem['code']} " if problem["code"] else ""
+            yield (
+                problem["filename"],
+                row,
+                f"{row}:{column}: {code}{problem['message']}",
+            )
 
     def repr_failure(self, excinfo):
         error = excinfo.value
@@ -173,24 +222,32 @@ class RuffItem(pytest.Item):
 
         # In the other styles pytest can color the text as if it was Python.
         failure = excinfo.getrepr(style="native")
-        text = f"{error}\n{error.details}".rstrip()
-        failure.reprtraceback.reprentries[0].lines = [f"{text}\n"]
+        failure.reprtraceback.reprentries[0].lines = [f"{error}\n"]
         # The summary, the JUnit report and other plugins read these.
-        failure.reprcrash.message = str(error).rstrip()
+        lines, descriptions = zip(*error.problems)
+        failure.reprcrash.message = "\n".join(descriptions)
         failure.reprcrash.path = str(self.path)
-        failure.reprcrash.lineno = 1
+        failure.reprcrash.lineno = lines[0]
         return failure
 
     def reportinfo(self):
         # pytest needs a line, even if it is the first one, to report a skipped test.
         return (self.path, 0, f"[{self.name}] {self.parent.nodeid}")
 
-    def handler(self, path):
-        return check_file(path, self._config_file)
+    def handler(self, path, problems):
+        return check_file(path, self._config_file, problems)
 
 
 class RuffFormatItem(RuffItem):
     name = "ruff-format"
+    batch_args = ("format", "--diff")
 
-    def handler(self, path):
+    @staticmethod
+    def read_batch(output):
+        # The diff of each file starts with its path in two lines.
+        diff = re.sub(r"\x1b\[[\d;]*m", "", output)
+        for path in re.findall(r"^--- (.+)\n\+\+\+ \1$", diff, re.MULTILINE):
+            yield path, 1, UNFORMATTED
+
+    def handler(self, path, problems):
         return format_file(path, self._config_file)
